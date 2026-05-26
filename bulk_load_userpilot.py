@@ -133,6 +133,74 @@ def get_conn() -> pyodbc.Connection:
     conn.fast_executemany = True
     return conn
 
+def load_definitions(conn: pyodbc.Connection, client: BlobServiceClient) -> None:
+    """
+    Load event name lookup tables from the latest date's definition files.
+    Creates userpilot_event_definitions (event_type, id) → (title, category, description).
+    """
+    cur = conn.cursor()
+    cur.execute("""
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='userpilot_event_definitions')
+        CREATE TABLE userpilot_event_definitions (
+            event_type  NVARCHAR(100) NOT NULL,
+            id          NVARCHAR(50)  NOT NULL,
+            title       NVARCHAR(500),
+            category    NVARCHAR(200),
+            description NVARCHAR(MAX),
+            CONSTRAINT PK_userpilot_event_definitions PRIMARY KEY (event_type, id))
+    """)
+    conn.commit()
+
+    # Find the latest date folder
+    prefix = f"{BLOB_PREFIX}/" if BLOB_PREFIX else ""
+    dates = set()
+    for b in list_blobs(client, prefix):
+        rel = b.name[len(prefix):]
+        parts = rel.split("/")
+        if len(parts) >= 2 and re.match(r"^\d{4}-\d{2}-\d{2}$", parts[0]):
+            dates.add(parts[0])
+    if not dates:
+        log.warning("No date folders found for definitions.")
+        return
+    latest = sorted(dates)[-1]
+    log.info(f"Loading definitions from {latest}...")
+
+    definition_files = [
+        ("labeled_events",   f"{latest}/labeled_events/labeled_events_definitions.ndjson"),
+        ("feature_tags",     f"{latest}/feature_tags/feature_tags_definitions.ndjson"),
+        ("tagged_pages",     f"{latest}/tagged_pages/tagged_pages_definitions.ndjson"),
+        ("trackable_events", f"{latest}/trackable_events/trackable_events_definitions.ndjson"),
+    ]
+
+    total = 0
+    for event_type, rel_path in definition_files:
+        blob_name = f"{BLOB_PREFIX}/{rel_path}" if BLOB_PREFIX else rel_path
+        try:
+            raw = get_cc(client).download_blob(blob_name).readall().decode("utf-8")
+            rows = []
+            for line in raw.splitlines():
+                if line.strip():
+                    r = json.loads(line)
+                    rows.append((event_type, str(r.get("id", "")),
+                                 r.get("title"), r.get("category"), r.get("description")))
+            for row in rows:
+                cur.execute("""
+                    MERGE userpilot_event_definitions AS T
+                    USING (SELECT ? AS event_type,? AS id,? AS title,? AS category,? AS description) AS S
+                    ON T.event_type=S.event_type AND T.id=S.id
+                    WHEN MATCHED THEN UPDATE SET title=S.title,category=S.category,description=S.description
+                    WHEN NOT MATCHED THEN INSERT (event_type,id,title,category,description)
+                         VALUES (S.event_type,S.id,S.title,S.category,S.description);
+                """, row)
+            conn.commit()
+            log.info(f"  {event_type}: {len(rows)} definitions")
+            total += len(rows)
+        except Exception as exc:
+            log.warning(f"  {event_type}: could not load — {exc}")
+
+    log.info(f"Definitions done — {total} total rows in userpilot_event_definitions")
+
+
 def ensure_schema(conn: pyodbc.Connection) -> None:
     cur = conn.cursor()
     cur.execute("""
@@ -604,7 +672,8 @@ def main() -> None:
             "  2. python bulk_load_userpilot.py              (load everything)\n"
         ),
     )
-    parser.add_argument("--discover",  action="store_true", help="Scan blobs, build full schema (run once first)")
+    parser.add_argument("--discover",     action="store_true", help="Scan blobs, build full schema (run once first)")
+    parser.add_argument("--definitions",  action="store_true", help="Load event name lookup table (userpilot_event_definitions)")
     parser.add_argument("--events",    action="store_true")
     parser.add_argument("--users",     action="store_true")
     parser.add_argument("--companies", action="store_true")
@@ -612,7 +681,7 @@ def main() -> None:
     parser.add_argument("--rerun",     metavar="YYYY-MM-DD", help="Force-reload a specific date")
     args = parser.parse_args()
 
-    run_all = not (args.events or args.users or args.companies or args.discover)
+    run_all = not (args.events or args.users or args.companies or args.discover or args.definitions)
 
     log.info("Connecting to Azure Blob Storage...")
     client = BlobServiceClient.from_connection_string(BLOB_CONN_STR)
@@ -624,6 +693,12 @@ def main() -> None:
     if args.discover:
         log.info("=== Discovery phase ===")
         run_discover(conn, client)
+        conn.close()
+        return
+
+    if args.definitions:
+        log.info("=== Event definitions ===")
+        load_definitions(conn, client)
         conn.close()
         return
 
